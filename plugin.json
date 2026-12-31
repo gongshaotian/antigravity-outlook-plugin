@@ -1,0 +1,21 @@
+{
+  "name": "outlook",
+  "displayName": "Outlook",
+  "version": "0.1.0",
+  "description": "Connect Antigravity to Microsoft Outlook (Outlook.com & Microsoft 365) via Microsoft Graph API to search, read, draft, and send emails, manage calendar events, and look up contacts.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "gongshaotian",
+    "url": "https://github.com/gongshaotian"
+  },
+  "homepage": "https://github.com/gongshaotian/antigravity-outlook-plugin#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gongshaotian/antigravity-outlook-plugin"
+  },
+  "suggestedPrompts": [
+    "Summarize my unread emails from today and highlight anything urgent",
+    "Check my Outlook calendar for tomorrow and find a 30-minute free slot",
+    "Draft a reply to the latest email from Alice confirming Friday's meeting"
+  ]
+}

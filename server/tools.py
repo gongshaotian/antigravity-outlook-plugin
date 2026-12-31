@@ -805,13 +805,16 @@ class OutlookToolbox:
 
         if query:
             # Microsoft Graph forbids $orderby and $skip when $search is used.
+            # Use standard Outlook KQL property names (isread:no, hasattachment:yes/no).
             search_terms = [query]
             if from_email:
                 search_terms.append(f"from:{from_email}")
             if unread_only:
-                search_terms.append("isRead:false")
+                search_terms.append("isread:no")
             if has_attachments is True:
-                search_terms.append("hasAttachments:true")
+                search_terms.append("hasattachment:yes")
+            elif has_attachments is False:
+                search_terms.append("hasattachment:no")
             params["$search"] = escape_search_query(" ".join(search_terms))
             headers["ConsistencyLevel"] = "eventual"
         else:
@@ -997,10 +1000,17 @@ class OutlookToolbox:
 
     # --- Calendar tools ---
 
+    @staticmethod
+    def _validate_timezone(raw_tz: Optional[str]) -> str:
+        tz = (raw_tz or "UTC").strip() or "UTC"
+        if any(ch in tz for ch in ('"', "\r", "\n")) or any(ord(ch) < 32 for ch in tz):
+            raise ValueError("Invalid `timezone`: must not contain quotes or control characters.")
+        return tz
+
     def _tool_outlook_list_events(self, args: Dict[str, Any]) -> Dict[str, Any]:
         start_dt = (args.get("start_datetime") or "").strip()
         end_dt = (args.get("end_datetime") or "").strip()
-        timezone = (args.get("timezone") or "UTC").strip()
+        timezone = self._validate_timezone(args.get("timezone"))
         calendar_id = (args.get("calendar_id") or "").strip()
         top = min(100, max(1, int(args.get("top", 25) or 25)))
         include_body = bool(args.get("include_body", False))
@@ -1050,7 +1060,7 @@ class OutlookToolbox:
         if not subject or not start_dt or not end_dt:
             raise ValueError("`subject`, `start_datetime`, and `end_datetime` are required.")
 
-        timezone = (args.get("timezone") or "UTC").strip()
+        timezone = self._validate_timezone(args.get("timezone"))
         body_type = (args.get("body_type") or "text").strip().lower()
         if body_type not in ("text", "html"):
             raise ValueError("`body_type` must be 'text' or 'html'.")
@@ -1088,7 +1098,7 @@ class OutlookToolbox:
 
     def _tool_outlook_update_event(self, args: Dict[str, Any]) -> Dict[str, Any]:
         event_id = validate_graph_id(args.get("event_id", ""), "event_id")
-        timezone = (args.get("timezone") or "UTC").strip()
+        timezone = self._validate_timezone(args.get("timezone"))
         patch: Dict[str, Any] = {}
 
         if args.get("subject") is not None:

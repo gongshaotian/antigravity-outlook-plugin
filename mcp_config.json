@@ -4,10 +4,7 @@
       "command": "python3",
       "args": [
         "${PLUGIN_ROOT}/server/outlook_mcp_server.py"
-      ],
-      "env": {
-        "PLUGIN_DATA": "${PLUGIN_DATA}"
-      }
+      ]
     }
   }
 }

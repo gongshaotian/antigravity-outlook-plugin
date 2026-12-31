@@ -301,11 +301,14 @@ class GraphAndToolsTests(unittest.TestCase):
         self.assertIn("%24skip=5", url)
         self.assertIn("isRead+eq+false", url)
 
-        # Search mode: omits $orderby and $skip, adds ConsistencyLevel: eventual
+        # Search mode: omits $orderby and $skip, adds ConsistencyLevel: eventual, uses KQL syntax
         self._enqueue_json({"value": []})
-        self.toolbox.call_tool("outlook_list_messages", {"query": "invoice", "skip": 10})
+        self.toolbox.call_tool(
+            "outlook_list_messages",
+            {"query": "invoice", "unread_only": True, "has_attachments": True, "skip": 10},
+        )
         _, url2, headers2, _ = self.http_requests[-1]
-        self.assertIn("%24search=%22invoice%22", url2)
+        self.assertIn("invoice+isread%3Ano+hasattachment%3Ayes", url2)
         self.assertNotIn("orderby", url2)
         self.assertNotIn("skip", url2)
         self.assertEqual(headers2.get("ConsistencyLevel"), "eventual")
@@ -395,6 +398,10 @@ class GraphAndToolsTests(unittest.TestCase):
         cancelled = self.toolbox.call_tool("outlook_cancel_event", {"event_id": "e2", "comment": "Rescheduling"})
         self.assertTrue(cancelled["cancelled"])
         self.assertTrue(self.http_requests[-1][1].endswith("/me/events/e2/cancel"))
+
+        # Invalid timezone header injection is rejected
+        with self.assertRaises(ValueError):
+            self.toolbox.call_tool("outlook_list_events", {"timezone": 'UTC"\r\nX-Injected: 1'})
 
         # Contacts search
         self._enqueue_json(
@@ -540,7 +547,11 @@ class PluginBundleValidationTests(unittest.TestCase):
 
         mcp_cfg = json.loads((PLUGIN_ROOT / "mcp_config.json").read_text(encoding="utf-8"))
         self.assertIn("outlook-graph", mcp_cfg["mcpServers"])
-        self.assertIn("${PLUGIN_ROOT}/server/outlook_mcp_server.py", mcp_cfg["mcpServers"]["outlook-graph"]["args"])
+        server_cfg = mcp_cfg["mcpServers"]["outlook-graph"]
+        self.assertIn("${PLUGIN_ROOT}/server/outlook_mcp_server.py", server_cfg["args"])
+        env_cfg = server_cfg.get("env") or {}
+        self.assertNotIn("PLUGIN_ROOT", env_cfg)
+        self.assertNotIn("PLUGIN_DATA", env_cfg)
 
         skill_md = (PLUGIN_ROOT / "skills" / "outlook" / "SKILL.md").read_text(encoding="utf-8")
         self.assertTrue(skill_md.startswith("---\n"))

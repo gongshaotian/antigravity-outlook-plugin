@@ -275,6 +275,51 @@ class GraphAndToolsTests(unittest.TestCase):
         raw = b"" if payload is None else json.dumps(payload).encode("utf-8")
         self.http_responses.append((status, headers or {}, raw))
 
+    def test_create_folder_and_move_message(self) -> None:
+        folder = {"id": "f1", "displayName": "Events & Meetings", "parentFolderId": "root",
+                  "totalItemCount": 0, "unreadItemCount": 0}
+        self._enqueue_json(folder, status=201)
+        created = self.toolbox.call_tool("outlook_create_folder", {"display_name": " Events & Meetings "})
+        self.assertEqual(created, folder)
+        method, url, _, body = self.http_requests[0]
+        self.assertEqual((method, urlparse(url).path), ("POST", "/v1.0/me/mailFolders"))
+        self.assertEqual(body, {"displayName": "Events & Meetings", "isHidden": False})
+        self._enqueue_json({"id": "m2"})
+        self.toolbox.call_tool("outlook_move_message", {"message_id": "m1", "destination_folder": created["id"]})
+        self.assertEqual(self.http_requests[1][3], {"destinationId": "f1"})
+
+    def test_create_child_folder_with_organize_only(self) -> None:
+        self.toolbox.call_tool("outlook_set_permissions", {"permissions": ["mail_organize"]})
+        for parent, encoded in (("inbox", "inbox"), ("A+B=", "A%2BB%3D")):
+            self._enqueue_json({"id": "child", "displayName": "Receipts"}, status=201)
+            self.toolbox.call_tool("outlook_create_folder", {"display_name": "Receipts", "parent_folder": parent})
+            method, url, _, body = self.http_requests[-1]
+            self.assertEqual((method, urlparse(url).path), ("POST", f"/v1.0/me/mailFolders/{encoded}/childFolders"))
+            self.assertEqual(body, {"displayName": "Receipts"})
+
+    def test_create_folder_rejects_invalid_input_before_graph(self) -> None:
+        for args in ({}, {"display_name": "  "}, {"display_name": 3}, {"display_name": "a\nb"},
+                     {"display_name": "a\t"}, {"display_name": "a", "parent_folder": "../bad"},
+                     {"display_name": "a", "parent_folder": ""}):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.toolbox.call_tool("outlook_create_folder", args)
+        self.assertFalse(self.http_requests)
+
+    def test_create_folder_permission_presets(self) -> None:
+        for preset in ("read_only", "safe_draft"):
+            self.toolbox.call_tool("outlook_set_permissions", {"preset": preset})
+            with self.assertRaises(PermissionDeniedError):
+                self.toolbox.call_tool("outlook_create_folder", {"display_name": "Travel"})
+        self.assertFalse(self.http_requests)
+
+    def test_create_folder_duplicate_and_other_conflicts(self) -> None:
+        for code, message in (("ErrorFolderExists", "already exists"), ("OtherConflict", "original")):
+            self._enqueue_json({"error": {"code": code, "message": "original"}}, status=409)
+            with self.assertRaisesRegex(GraphAPIError, message) as error:
+                self.toolbox.call_tool("outlook_create_folder", {"display_name": "Travel"})
+            self.assertEqual(error.exception.code, code)
+        self.assertEqual(len(self.http_requests), 2)
+
     def test_graph_retries_on_401_and_429(self) -> None:
         self._enqueue_json({"error": {"code": "InvalidAuthenticationToken", "message": "Expired"}}, status=401)
         self.token_responses.append(
@@ -561,7 +606,7 @@ class StdioMCPIntegrationTests(unittest.TestCase):
 
             # 3: tools/list
             tools = responses[2]["result"]["tools"]
-            self.assertEqual(len(tools), 21)
+            self.assertEqual(len(tools), 22)
             names = [t["name"] for t in tools]
             self.assertEqual(len(names), len(set(names)))
             self.assertTrue(all(n.startswith("outlook_") for n in names))

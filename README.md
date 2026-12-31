@@ -7,7 +7,7 @@
 </p>
 
 - **Zero third-party dependencies**: Pure Python 3.9+ standard library MCP server—no `pip install` or `npm install` required.
-- **Full Outlook coverage (21 MCP tools)**: Mail, Calendar, Contacts, fine-grained permission controls, and OAuth 2.0 lifecycle management.
+- **Full Outlook coverage (22 MCP tools)**: Mail, Calendar, Contacts, fine-grained permission controls, and OAuth 2.0 lifecycle management.
 - **Safe by design**: Public-client OAuth 2.0 (Device Code Flow + PKCE), MCP-level permission presets & capability switches paired with minimal OAuth scopes, local `0600` (POSIX) token storage under `${PLUGIN_DATA}`, host/redirect allowlists, and built-in confirmation guardrails.
 
 ---
@@ -17,9 +17,15 @@
 | Category | Tools |
 | :--- | :--- |
 | **Auth & Permissions** | `outlook_configure`, `outlook_set_permissions`, `outlook_auth_status`, `outlook_auth_start`, `outlook_auth_complete`, `outlook_auth_logout` |
-| **Mail** | `outlook_list_folders`, `outlook_list_messages`, `outlook_get_message`, `outlook_create_draft`, `outlook_send_mail`, `outlook_reply_message`, `outlook_update_message`, `outlook_move_message`, `outlook_delete_message` |
+| **Mail** | `outlook_list_folders`, `outlook_create_folder`, `outlook_list_messages`, `outlook_get_message`, `outlook_create_draft`, `outlook_send_mail`, `outlook_reply_message`, `outlook_update_message`, `outlook_move_message`, `outlook_delete_message` |
 | **Calendar** | `outlook_list_events`, `outlook_create_event`, `outlook_update_event`, `outlook_cancel_event` |
 | **Contacts** | `outlook_list_contacts`, `outlook_get_contact` |
+
+### Mail organization
+
+With `mail_organize` enabled, call `outlook_create_folder` with `{"display_name": "Finance"}` to create a top-level folder.
+For a subfolder, use `{"display_name": "Receipts", "parent_folder": "inbox"}` or supply a folder ID as the parent.
+Use the returned `id` as `destination_folder` in `outlook_move_message`. Creation is disabled in `read_only` and `safe_draft`.
 
 ---
 

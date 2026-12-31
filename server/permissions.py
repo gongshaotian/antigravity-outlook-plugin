@@ -34,6 +34,7 @@ _AUTH_AND_CONFIG_TOOLS = {
 }
 
 _STATIC_TOOL_PERMISSIONS: Dict[str, str] = {
+    "outlook_create_folder": "mail_organize",
     "outlook_list_folders": "mail_read",
     "outlook_list_messages": "mail_read",
     "outlook_get_message": "mail_read",

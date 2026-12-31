@@ -52,6 +52,11 @@ via Microsoft Graph API v1.0.
 
 - **Browse folders:** Call `outlook_list_folders` to inspect unread counts and
   custom folder IDs.
+- **Create folders:** With `mail_organize`, call `outlook_create_folder` with
+  `display_name` and optionally `parent_folder` (an ID or a name like `inbox`).
+  Omit the parent for a top-level folder. Use the returned `id` as
+  `destination_folder` for a move. If the name already exists, do not retry
+  the same creation request.
 - **Triage & search:** Call `outlook_list_messages` with `folder: "inbox"`,
   `unread_only: true`, or `query` for keyword search (Graph `$search`).
   - Note: When `query` is provided, pagination via `skip` is not supported by

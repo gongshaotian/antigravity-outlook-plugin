@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import unicodedata
 from typing import Any, Dict, List, Optional
 
 from .auth import OutlookAuthManager
@@ -17,7 +18,7 @@ from .formatting import (
     validate_graph_id,
     validate_timezone,
 )
-from .graph import GraphClient
+from .graph import GraphAPIError, GraphClient
 from .permissions import (
     ALL_PERMISSIONS,
     PERMISSION_PRESETS,
@@ -239,6 +240,31 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "readOnlyHint": True,
             "destructiveHint": False,
             "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    {
+        "name": "outlook_create_folder",
+        "description": (
+            "Create a mail folder at the mailbox root or under a parent folder. "
+            "Pass the returned id to outlook_move_message as destination_folder."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "display_name": {"type": "string", "minLength": 1, "description": "Name of the new mail folder."},
+                "parent_folder": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Parent folder ID or well-known name such as inbox. Omit for a top-level folder.",
+                },
+            },
+            "required": ["display_name"],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
             "openWorldHint": True,
         },
     },
@@ -895,6 +921,32 @@ class OutlookToolbox:
             "count": len(folders),
             "folders": folders,
         }
+
+    def _tool_outlook_create_folder(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        name = args.get("display_name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("`display_name` must be a non-empty string.")
+        if any(unicodedata.category(char) == "Cc" for char in name):
+            raise ValueError("`display_name` cannot contain control characters.")
+
+        path = "/me/mailFolders"
+        body: Dict[str, Any] = {"displayName": name.strip()}
+        if "parent_folder" in args:
+            parent = validate_graph_id(args["parent_folder"], "parent_folder")
+            path += f"/{parent}/childFolders"
+        else:
+            body["isHidden"] = False
+
+        try:
+            return self.graph.request("POST", path, body=body)
+        except GraphAPIError as exc:
+            if exc.status_code == 409 and exc.code == "ErrorFolderExists":
+                raise GraphAPIError(
+                    exc.status_code, exc.code,
+                    "A folder with this name already exists under the selected parent. Choose another name.",
+                    request_id=exc.request_id,
+                ) from exc
+            raise
 
     @staticmethod
     def _opt_str(args: Dict[str, Any], key: str, default: str = "") -> str:

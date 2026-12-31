@@ -171,6 +171,14 @@ def html_to_text(raw_html: str) -> str:
     return parser.get_text()
 
 
+def text_to_html_fragment(text: str) -> str:
+    """Convert plain text into an HTML fragment with escaped entities and <br> line breaks."""
+    if not text:
+        return ""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return html.escape(normalized, quote=False).replace("\n", "<br>\n")
+
+
 def validate_graph_id(value: str, label: str = "id") -> str:
     """Validate and URL-encode a Microsoft Graph resource identifier."""
     if not isinstance(value, str) or not value.strip():

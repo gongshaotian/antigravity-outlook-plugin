@@ -13,6 +13,7 @@ from .formatting import (
     format_message_detail,
     format_message_summary,
     parse_recipients,
+    text_to_html_fragment,
     validate_graph_id,
     validate_timezone,
 )
@@ -434,7 +435,12 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "comment": {
                     "type": "string",
-                    "description": "Reply text to include above the quoted thread.",
+                    "description": "Reply text (or HTML when comment_type='html') to include above the quoted thread.",
+                },
+                "comment_type": {
+                    "type": "string",
+                    "enum": ["text", "html"],
+                    "description": "Comment format: 'text' (default; HTML-escaped with line breaks preserved) or 'html'.",
                 },
                 "reply_all": {
                     "type": "boolean",
@@ -1042,9 +1048,13 @@ class OutlookToolbox:
 
     def _tool_outlook_reply_message(self, args: Dict[str, Any]) -> Dict[str, Any]:
         msg_id = validate_graph_id(args.get("message_id", ""), "message_id")
-        comment = str(args.get("comment") or "").strip()
+        comment = self._opt_str(args, "comment")
         if not comment:
             raise ValueError("`comment` must be non-empty.")
+        comment_type = self._opt_str(args, "comment_type", "text").lower() or "text"
+        if comment_type not in ("text", "html"):
+            raise ValueError("`comment_type` must be 'text' or 'html'.")
+        formatted_comment = text_to_html_fragment(comment) if comment_type == "text" else comment
         reply_all = bool(args.get("reply_all", False))
         create_draft = bool(args.get("create_draft", True))
 
@@ -1053,7 +1063,7 @@ class OutlookToolbox:
             draft = self.graph.request(
                 "POST",
                 f"/me/messages/{msg_id}/{action}",
-                body={"comment": comment},
+                body={"comment": formatted_comment},
             )
             return {
                 "created_draft": True,
@@ -1065,7 +1075,7 @@ class OutlookToolbox:
         self.graph.request(
             "POST",
             f"/me/messages/{msg_id}/{action}",
-            body={"comment": comment},
+            body={"comment": formatted_comment},
         )
         return {
             "sent": True,

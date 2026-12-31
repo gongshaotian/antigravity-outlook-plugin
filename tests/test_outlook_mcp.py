@@ -24,6 +24,7 @@ from server.formatting import (
     format_event,
     html_to_text,
     parse_recipients,
+    text_to_html_fragment,
     validate_graph_id,
     validate_timezone,
 )
@@ -48,6 +49,15 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("Hello World!", text)
         self.assertIn("- Item 1", text)
         self.assertIn("docs (https://example.com)", text)
+
+    def test_text_to_html_fragment_preserves_breaks_and_escapes_html(self) -> None:
+        raw = "Hi Alice,\r\n\r\nCheck std::vector<int> & \"quotes\" <alice@example.com>\rBest,\nSean"
+        converted = text_to_html_fragment(raw)
+        self.assertEqual(
+            converted,
+            'Hi Alice,<br>\n<br>\nCheck std::vector&lt;int&gt; &amp; "quotes" &lt;alice@example.com&gt;<br>\nBest,<br>\nSean',
+        )
+        self.assertEqual(text_to_html_fragment(""), "")
 
     def test_parse_recipients_formats_and_validates(self) -> None:
         parsed = parse_recipients(["Alice <alice@example.com>", "bob@example.com"])
@@ -353,6 +363,53 @@ class GraphAndToolsTests(unittest.TestCase):
         self._enqueue_json(None, status=204)
         dl = self.toolbox.call_tool("outlook_delete_message", {"message_id": "m1"})
         self.assertTrue(dl["deleted"])
+
+    def test_reply_message_preserves_newlines_escapes_html_and_supports_html_mode(self) -> None:
+        multiline = (
+            "Hi Alice,\n\n"
+            "Thanks for reaching out about std::vector<int> & R&D.\n\n"
+            "Best,\nSean"
+        )
+        expected_html = (
+            "Hi Alice,<br>\n<br>\n"
+            "Thanks for reaching out about std::vector&lt;int&gt; &amp; R&amp;D.<br>\n<br>\n"
+            "Best,<br>\nSean"
+        )
+
+        # Draft reply (default comment_type="text")
+        self._enqueue_json({"id": "r-ml", "subject": "Re: Hi", "isDraft": True})
+        res_draft = self.toolbox.call_tool(
+            "outlook_reply_message",
+            {"message_id": "m1", "comment": multiline, "create_draft": True},
+        )
+        self.assertTrue(res_draft["created_draft"])
+        self.assertEqual(self.http_requests[-1][3]["comment"], expected_html)
+
+        # Direct send reply (create_draft=False, default comment_type="text")
+        self._enqueue_json(None, status=202)
+        res_send = self.toolbox.call_tool(
+            "outlook_reply_message",
+            {"message_id": "m1", "comment": multiline, "create_draft": False, "reply_all": True},
+        )
+        self.assertTrue(res_send["sent"])
+        self.assertTrue(self.http_requests[-1][1].endswith("/me/messages/m1/replyAll"))
+        self.assertEqual(self.http_requests[-1][3]["comment"], expected_html)
+
+        # Explicit HTML passthrough (comment_type="html")
+        raw_html = "<p>Hi <b>Alice</b>,</p><p>Sounds great!</p>"
+        self._enqueue_json({"id": "r-html", "subject": "Re: Hi", "isDraft": True})
+        self.toolbox.call_tool(
+            "outlook_reply_message",
+            {"message_id": "m1", "comment": raw_html, "comment_type": "html"},
+        )
+        self.assertEqual(self.http_requests[-1][3]["comment"], raw_html)
+
+        # Invalid comment_type is rejected
+        with self.assertRaises(ValueError):
+            self.toolbox.call_tool(
+                "outlook_reply_message",
+                {"message_id": "m1", "comment": "Hello", "comment_type": "markdown"},
+            )
 
     def test_calendar_and_contacts_tools(self) -> None:
         # List events via calendarView

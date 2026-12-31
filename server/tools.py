@@ -14,8 +14,15 @@ from .formatting import (
     format_message_summary,
     parse_recipients,
     validate_graph_id,
+    validate_timezone,
 )
 from .graph import GraphClient
+from .permissions import (
+    ALL_PERMISSIONS,
+    PERMISSION_PRESETS,
+    PermissionDeniedError,
+    required_permission_for_tool,
+)
 
 MESSAGE_LIST_SELECT = (
     "id,subject,from,toRecipients,receivedDateTime,sentDateTime,"
@@ -38,7 +45,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "description": (
             "Save Microsoft Entra ID OAuth 2.0 app settings (client_id and optional tenant_id / redirect_uri) "
             "for Outlook.com and Microsoft 365 access. Use tenant_id='common' (default) to support both "
-            "personal Outlook.com/Hotmail accounts and work/school Microsoft 365 accounts."
+            "personal Outlook.com/Hotmail accounts and work/school Microsoft 365 accounts. "
+            "Always confirm with the user before overriding OAuth configuration."
         ),
         "inputSchema": {
             "type": "object",
@@ -60,7 +68,53 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         },
         "annotations": {
             "readOnlyHint": False,
-            "destructiveHint": False,
+            "destructiveHint": True,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "outlook_set_permissions",
+        "description": (
+            "Configure MCP-level Outlook capability switches and minimal OAuth scopes using a preset "
+            "('full', 'safe_draft', 'read_only') or fine-grained toggles (mail_read, mail_draft, "
+            "mail_organize, mail_delete, mail_send, calendar_read, calendar_write, contacts_read). "
+            "Disabling permissions takes effect immediately at the MCP server layer without re-login; "
+            "enabling capabilities whose Microsoft scopes are not yet granted will report reauth_required=true. "
+            "Always confirm with the user before enabling additional permissions."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "preset": {
+                    "type": "string",
+                    "enum": list(PERMISSION_PRESETS.keys()),
+                    "description": (
+                        "Permission preset: 'full' (all mail/calendar/contacts), "
+                        "'safe_draft' (mail_read, mail_draft, calendar_read; blocks send/delete/contacts/calendar writes), "
+                        "or 'read_only' (mail_read, calendar_read only)."
+                    ),
+                },
+                "permissions": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": list(ALL_PERMISSIONS)},
+                    "description": "Explicit full list of permissions to enable (replaces current set; cannot be combined with preset).",
+                },
+                "enable": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": list(ALL_PERMISSIONS)},
+                    "description": "Permissions to turn ON incrementally.",
+                },
+                "disable": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": list(ALL_PERMISSIONS)},
+                    "description": "Permissions to turn OFF incrementally (enforced immediately by the MCP server).",
+                },
+            },
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
             "idempotentHint": True,
             "openWorldHint": False,
         },
@@ -68,8 +122,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "outlook_auth_status",
         "description": (
-            "Check Outlook plugin configuration, OAuth sign-in state, token expiry, granted scopes, "
-            "and (when signed in) the signed-in Microsoft account profile."
+            "Check Outlook plugin configuration, active permission preset/switches, OAuth sign-in state, "
+            "token expiry, granted scopes, and (when signed in) the signed-in Microsoft account profile."
         ),
         "inputSchema": {
             "type": "object",
@@ -90,9 +144,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "outlook_auth_start",
         "description": (
-            "Start OAuth 2.0 sign-in for Outlook.com or Microsoft 365. Defaults to 'device_code' flow "
-            "(returns verification_uri and user_code for the user to open in any browser). "
-            "Alternatively supports 'pkce' browser authorization code flow."
+            "Start OAuth 2.0 sign-in for Outlook.com or Microsoft 365 requesting only the minimal scopes "
+            "needed for active permissions. Optionally pass `preset` ('full', 'safe_draft', 'read_only') "
+            "or `permissions` to configure the permission level before starting sign-in. Defaults to "
+            "'device_code' flow; also supports 'pkce'."
         ),
         "inputSchema": {
             "type": "object",
@@ -101,7 +156,17 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "enum": ["device_code", "pkce"],
                     "description": "Authentication method: 'device_code' (recommended default) or 'pkce'.",
-                }
+                },
+                "preset": {
+                    "type": "string",
+                    "enum": list(PERMISSION_PRESETS.keys()),
+                    "description": "Optional permission preset ('full', 'safe_draft', 'read_only') to apply before sign-in.",
+                },
+                "permissions": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": list(ALL_PERMISSIONS)},
+                    "description": "Optional explicit list of permissions to apply before sign-in.",
+                },
             },
         },
         "annotations": {
@@ -425,7 +490,11 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "outlook_move_message",
-        "description": "Move an Outlook email to another folder (by folder ID or well-known name such as 'archive', 'inbox', 'deleteditems', 'junkemail').",
+        "description": (
+            "Move an Outlook email to another folder (by folder ID or well-known name such as "
+            "'archive', 'inbox', 'deleteditems', 'junkemail'). Confirm with the user before moving "
+            "messages to 'deleteditems' or 'junkemail'."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -514,7 +583,11 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "outlook_create_event",
-        "description": "Create a new Outlook calendar event or meeting with optional attendees, location, and Teams/online meeting link.",
+        "description": (
+            "Create a new Outlook calendar event or meeting with optional attendees, location, and "
+            "Teams/online meeting link. Always confirm attendees, time, timezone, and body with the "
+            "user before creating an event that sends invitations to external participants."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -574,14 +647,17 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         },
         "annotations": {
             "readOnlyHint": False,
-            "destructiveHint": False,
+            "destructiveHint": True,
             "idempotentHint": False,
             "openWorldHint": True,
         },
     },
     {
         "name": "outlook_update_event",
-        "description": "Update an existing Outlook calendar event (title, time, location, body, or attendees).",
+        "description": (
+            "Update an existing Outlook calendar event (title, time, location, body, or attendees). "
+            "Always confirm changes with the user before sending updated invitations to external attendees."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -613,7 +689,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         },
         "annotations": {
             "readOnlyHint": False,
-            "destructiveHint": False,
+            "destructiveHint": True,
             "idempotentHint": True,
             "openWorldHint": True,
         },
@@ -714,6 +790,22 @@ class OutlookToolbox:
         handler = getattr(self, f"_tool_{name}", None)
         if handler is None:
             raise ValueError(f"Unknown tool: {name}")
+
+        required_perm = required_permission_for_tool(name, args)
+        if required_perm is not None:
+            enabled = self.auth.get_permissions()
+            if required_perm not in enabled:
+                if self.auth.is_permissions_locked():
+                    raise PermissionDeniedError(
+                        f"Tool `{name}` requires permission `{required_perm}`, which is disabled "
+                        "and locked by the OUTLOOK_PERMISSIONS environment variable."
+                    )
+                raise PermissionDeniedError(
+                    f"Tool `{name}` requires permission `{required_perm}`, which is currently disabled. "
+                    "Ask the user for confirmation and call `outlook_set_permissions` "
+                    f"(e.g. enable=['{required_perm}']) to allow it."
+                )
+
         return handler(args)
 
     # --- Auth tools ---
@@ -723,6 +815,14 @@ class OutlookToolbox:
             client_id=args.get("client_id", ""),
             tenant_id=args.get("tenant_id"),
             redirect_uri=args.get("redirect_uri"),
+        )
+
+    def _tool_outlook_set_permissions(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return self.auth.set_permissions(
+            preset=args.get("preset"),
+            permissions=args.get("permissions"),
+            enable=args.get("enable"),
+            disable=args.get("disable"),
         )
 
     def _tool_outlook_auth_status(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -746,12 +846,20 @@ class OutlookToolbox:
         return status
 
     def _tool_outlook_auth_start(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        preset = args.get("preset")
+        permissions = args.get("permissions")
+        if preset is not None or permissions is not None:
+            self.auth.set_permissions(preset=preset, permissions=permissions)
+
         method = (args.get("method") or "device_code").strip().lower()
         if method == "device_code":
-            return self.auth.start_device_code_flow()
-        if method == "pkce":
-            return self.auth.start_pkce_flow()
-        raise ValueError(f"Unsupported auth method: {method!r}. Use 'device_code' or 'pkce'.")
+            result = self.auth.start_device_code_flow()
+        elif method == "pkce":
+            result = self.auth.start_pkce_flow()
+        else:
+            raise ValueError(f"Unsupported auth method: {method!r}. Use 'device_code' or 'pkce'.")
+        result["permissions"] = self.auth.get_permissions()
+        return result
 
     def _tool_outlook_auth_complete(self, args: Dict[str, Any]) -> Dict[str, Any]:
         return self.auth.complete_auth(
@@ -782,11 +890,23 @@ class OutlookToolbox:
             "folders": folders,
         }
 
+    @staticmethod
+    def _opt_str(args: Dict[str, Any], key: str, default: str = "") -> str:
+        val = args.get(key)
+        if val is None:
+            return default
+        if not isinstance(val, str):
+            raise ValueError(f"`{key}` must be a string.")
+        return val.strip()
+
     def _tool_outlook_list_messages(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        folder = (args.get("folder") or "").strip()
-        query = (args.get("query") or "").strip()
+        folder = self._opt_str(args, "folder")
+        query = self._opt_str(args, "query")
         unread_only = bool(args.get("unread_only", False))
-        from_email = (args.get("from_email") or "").strip()
+        from_email = self._opt_str(args, "from_email")
+        if from_email:
+            # Validate sender email address to prevent search/filter injection.
+            from_email = parse_recipients([from_email])[0]["emailAddress"]["address"]
         has_attachments = args.get("has_attachments")
         top = min(50, max(1, int(args.get("top", 20) or 20)))
         skip = max(0, int(args.get("skip", 0) or 0))
@@ -865,7 +985,7 @@ class OutlookToolbox:
         if subject is None or body is None:
             raise ValueError("Both `subject` and `body` are required.")
 
-        body_type = (args.get("body_type") or "text").strip().lower()
+        body_type = self._opt_str(args, "body_type", "text").lower() or "text"
         if body_type not in ("text", "html"):
             raise ValueError("`body_type` must be 'text' or 'html'.")
 
@@ -893,7 +1013,7 @@ class OutlookToolbox:
         }
 
     def _tool_outlook_send_mail(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        draft_id = (args.get("draft_id") or "").strip()
+        draft_id = self._opt_str(args, "draft_id")
         if draft_id:
             safe_id = validate_graph_id(draft_id, "draft_id")
             self.graph.request("POST", f"/me/messages/{safe_id}/send")
@@ -976,7 +1096,7 @@ class OutlookToolbox:
 
     def _tool_outlook_move_message(self, args: Dict[str, Any]) -> Dict[str, Any]:
         msg_id = validate_graph_id(args.get("message_id", ""), "message_id")
-        dest = (args.get("destination_folder") or "").strip()
+        dest = self._opt_str(args, "destination_folder")
         if not dest:
             raise ValueError("`destination_folder` is required.")
         moved = self.graph.request(
@@ -1000,18 +1120,11 @@ class OutlookToolbox:
 
     # --- Calendar tools ---
 
-    @staticmethod
-    def _validate_timezone(raw_tz: Optional[str]) -> str:
-        tz = (raw_tz or "UTC").strip() or "UTC"
-        if any(ch in tz for ch in ('"', "\r", "\n")) or any(ord(ch) < 32 for ch in tz):
-            raise ValueError("Invalid `timezone`: must not contain quotes or control characters.")
-        return tz
-
     def _tool_outlook_list_events(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        start_dt = (args.get("start_datetime") or "").strip()
-        end_dt = (args.get("end_datetime") or "").strip()
-        timezone = self._validate_timezone(args.get("timezone"))
-        calendar_id = (args.get("calendar_id") or "").strip()
+        start_dt = self._opt_str(args, "start_datetime")
+        end_dt = self._opt_str(args, "end_datetime")
+        timezone = validate_timezone(self._opt_str(args, "timezone", "UTC") or "UTC")
+        calendar_id = self._opt_str(args, "calendar_id")
         top = min(100, max(1, int(args.get("top", 25) or 25)))
         include_body = bool(args.get("include_body", False))
 
@@ -1054,14 +1167,14 @@ class OutlookToolbox:
         return attendees
 
     def _tool_outlook_create_event(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        subject = (args.get("subject") or "").strip()
-        start_dt = (args.get("start_datetime") or "").strip()
-        end_dt = (args.get("end_datetime") or "").strip()
+        subject = self._opt_str(args, "subject")
+        start_dt = self._opt_str(args, "start_datetime")
+        end_dt = self._opt_str(args, "end_datetime")
         if not subject or not start_dt or not end_dt:
             raise ValueError("`subject`, `start_datetime`, and `end_datetime` are required.")
 
-        timezone = self._validate_timezone(args.get("timezone"))
-        body_type = (args.get("body_type") or "text").strip().lower()
+        timezone = validate_timezone(self._opt_str(args, "timezone", "UTC") or "UTC")
+        body_type = self._opt_str(args, "body_type", "text").lower() or "text"
         if body_type not in ("text", "html"):
             raise ValueError("`body_type` must be 'text' or 'html'.")
 
@@ -1084,7 +1197,7 @@ class OutlookToolbox:
         if attendees:
             payload["attendees"] = attendees
 
-        calendar_id = (args.get("calendar_id") or "").strip()
+        calendar_id = self._opt_str(args, "calendar_id")
         path = (
             f"/me/calendars/{validate_graph_id(calendar_id, 'calendar_id')}/events"
             if calendar_id
@@ -1098,7 +1211,7 @@ class OutlookToolbox:
 
     def _tool_outlook_update_event(self, args: Dict[str, Any]) -> Dict[str, Any]:
         event_id = validate_graph_id(args.get("event_id", ""), "event_id")
-        timezone = self._validate_timezone(args.get("timezone"))
+        timezone = validate_timezone(self._opt_str(args, "timezone", "UTC") or "UTC")
         patch: Dict[str, Any] = {}
 
         if args.get("subject") is not None:
@@ -1110,7 +1223,7 @@ class OutlookToolbox:
         if args.get("location") is not None:
             patch["location"] = {"displayName": str(args["location"])}
         if args.get("body") is not None:
-            body_type = (args.get("body_type") or "text").strip().lower()
+            body_type = self._opt_str(args, "body_type", "text").lower() or "text"
             if body_type not in ("text", "html"):
                 raise ValueError("`body_type` must be 'text' or 'html'.")
             patch["body"] = {
@@ -1131,7 +1244,7 @@ class OutlookToolbox:
 
     def _tool_outlook_cancel_event(self, args: Dict[str, Any]) -> Dict[str, Any]:
         event_id = validate_graph_id(args.get("event_id", ""), "event_id")
-        comment = (args.get("comment") or "").strip()
+        comment = self._opt_str(args, "comment")
         if comment:
             self.graph.request("POST", f"/me/events/{event_id}/cancel", body={"comment": comment})
             return {
@@ -1149,7 +1262,7 @@ class OutlookToolbox:
     # --- Contacts tools ---
 
     def _tool_outlook_list_contacts(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        query = (args.get("query") or "").strip()
+        query = self._opt_str(args, "query")
         top = min(100, max(1, int(args.get("top", 25) or 25)))
         skip = max(0, int(args.get("skip", 0) or 0))
 

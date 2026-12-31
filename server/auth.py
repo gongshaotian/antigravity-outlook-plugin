@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import os
+import re
 import secrets
 import socket
 import stat
@@ -13,10 +15,23 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from . import __version__
+from .permissions import (
+    DEFAULT_PRESET,
+    PERMISSION_PRESETS,
+    PermissionDeniedError,
+    detect_preset,
+    missing_scopes_for_permissions,
+    normalize_permission_list,
+    parse_permissions_spec,
+    resolve_updated_permissions,
+    scopes_for_permissions,
+)
 
 # Public OAuth 2.0 client ID for "Antigravity Outlook Plugin" (contains no client secret;
 # supports personal Microsoft accounts and multitenant Microsoft 365 via tenant_id="common").
@@ -28,7 +43,20 @@ DEFAULT_SCOPES = (
     "offline_access User.Read Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.Read"
 )
 AUTHORITY_BASE = "https://login.microsoftonline.com"
+ALLOWED_AUTHORITY_HOSTS = {"login.microsoftonline.com"}
+NATIVE_CLIENT_REDIRECT_URI = "https://login.microsoftonline.com/common/oauth2/nativeclient"
 TOKEN_REFRESH_BUFFER_SECONDS = 120
+MAX_OAUTH_RESPONSE_BYTES = 1 * 1024 * 1024  # 1 MiB
+
+_CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_TENANT_DOMAIN_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$"
+)
+_SPECIAL_TENANTS = {"common", "consumers", "organizations"}
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 class ConfigError(RuntimeError):
@@ -49,6 +77,56 @@ class OAuthError(RuntimeError):
         super().__init__(f"{error}: {description}" if description else error)
 
 
+def validate_client_id(value: str) -> str:
+    """Validate Microsoft Entra ID Application (client) ID."""
+    cleaned = (value or "").strip() if isinstance(value, str) else ""
+    if not cleaned or not _CLIENT_ID_RE.match(cleaned):
+        raise ConfigError(
+            "client_id must be a valid Microsoft Entra ID Application (client) ID without whitespace or special characters."
+        )
+    return cleaned
+
+
+def validate_tenant_id(value: str) -> str:
+    """Validate tenant_id to prevent URL/path injection on the Microsoft authority host."""
+    cleaned = (value or "").strip() if isinstance(value, str) else ""
+    if not cleaned:
+        raise ConfigError("tenant_id must be a non-empty string.")
+    lowered = cleaned.lower()
+    if lowered in _SPECIAL_TENANTS:
+        return lowered
+    if _UUID_RE.match(cleaned) or (len(cleaned) <= 253 and _TENANT_DOMAIN_RE.match(cleaned)):
+        return cleaned
+    raise ConfigError(
+        "tenant_id must be 'common', 'consumers', 'organizations', a tenant UUID, or a verified domain name."
+    )
+
+
+def validate_redirect_uri(value: str) -> str:
+    """Restrict redirect_uri to local loopback URLs or Microsoft's native client URI."""
+    cleaned = (value or "").strip() if isinstance(value, str) else ""
+    if not cleaned:
+        raise ConfigError("redirect_uri must be a non-empty string.")
+    if cleaned == NATIVE_CLIENT_REDIRECT_URI:
+        return cleaned
+    parsed = urlparse(cleaned)
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname not in _LOOPBACK_HOSTS
+        or parsed.port is None
+        or not (1 <= parsed.port <= 65535)
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ConfigError(
+            "redirect_uri must be a loopback HTTP URI (e.g. http://localhost:8765/callback) "
+            f"or {NATIVE_CLIENT_REDIRECT_URI}."
+        )
+    return cleaned
+
+
 def resolve_data_dir(explicit_dir: Optional[UnionPath] = None) -> Path:
     """Resolve persistent storage directory for config and tokens."""
     if explicit_dir:
@@ -64,15 +142,15 @@ UnionPath = Any
 
 
 def _secure_write_json(path: Path, payload: Dict[str, Any]) -> None:
-    """Atomically write JSON with restrictive 0600 permissions."""
+    """Atomically write JSON with restrictive 0600 permissions and symlink-safe temp creation."""
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(path.parent, 0o700)
     except OSError:
         pass
 
-    tmp_path = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    tmp_path = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{secrets.token_hex(8)}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(tmp_path), flags, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -103,7 +181,28 @@ def _read_json(path: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
+class _NoCrossHostRedirectHandler(HTTPRedirectHandler):
+    """Prevent OAuth requests from being redirected to untrusted hosts or plain HTTP."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        parsed = urlparse(newurl)
+        if parsed.scheme != "https" or parsed.hostname not in ALLOWED_AUTHORITY_HOSTS:
+            raise OAuthError(
+                "untrusted_redirect",
+                "Refused redirect to untrusted OAuth authority host.",
+                code,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OAUTH_OPENER = build_opener(_NoCrossHostRedirectHandler)
+
+
 def _default_post_form(url: str, form_data: Dict[str, str], timeout: int = 30) -> Tuple[int, Dict[str, Any]]:
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or parsed.hostname not in ALLOWED_AUTHORITY_HOSTS:
+        raise OAuthError("untrusted_authority", "Refused to send OAuth request to untrusted host.", 0)
+
     encoded = urlencode(form_data).encode("utf-8")
     req = Request(
         url,
@@ -111,21 +210,24 @@ def _default_post_form(url: str, form_data: Dict[str, str], timeout: int = 30) -
         headers={
             "Content-Type": "application/x-www-form-urlencoded",
             "Accept": "application/json",
-            "User-Agent": "antigravity-outlook-mcp/0.1.0",
+            "User-Agent": f"antigravity-outlook-mcp/{__version__}",
         },
         method="POST",
     )
     try:
-        with urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+        with _OAUTH_OPENER.open(req, timeout=timeout) as resp:
+            raw_bytes = resp.read(MAX_OAUTH_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > MAX_OAUTH_RESPONSE_BYTES:
+                raise OAuthError("response_too_large", "OAuth authority response exceeded size limit.", resp.status)
+            raw = raw_bytes.decode("utf-8", errors="replace")
             return resp.status, json.loads(raw) if raw else {}
     except HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
+        raw = exc.read(MAX_OAUTH_RESPONSE_BYTES).decode("utf-8", errors="replace")
         try:
-            parsed = json.loads(raw) if raw else {}
+            parsed_err = json.loads(raw) if raw else {}
         except json.JSONDecodeError:
-            parsed = {"error": f"http_{exc.code}", "error_description": raw or exc.reason}
-        return exc.code, parsed
+            parsed_err = {"error": f"http_{exc.code}", "error_description": raw or exc.reason}
+        return exc.code, parsed_err
     except URLError as exc:
         raise OAuthError("network_error", f"Failed to reach Microsoft identity endpoint: {exc.reason}", 0) from exc
 
@@ -133,10 +235,17 @@ def _default_post_form(url: str, form_data: Dict[str, str], timeout: int = 30) -
 class _LoopbackCallbackServer:
     """Temporary local HTTP server for capturing OAuth 2.0 PKCE redirects."""
 
-    def __init__(self, host: str, port: int, expected_path: str) -> None:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        expected_path: str,
+        expected_state: Optional[str] = None,
+    ) -> None:
         self.host = host
         self.port = port
         self.expected_path = expected_path or "/callback"
+        self.expected_state = expected_state
         self.code: Optional[str] = None
         self.state: Optional[str] = None
         self.error: Optional[str] = None
@@ -155,11 +264,35 @@ class _LoopbackCallbackServer:
                     self.send_response(404)
                     self.end_headers()
                     return
+
                 query = parse_qs(parsed.query)
-                parent.code = (query.get("code") or [None])[0]
-                parent.state = (query.get("state") or [None])[0]
-                parent.error = (query.get("error") or [None])[0]
-                parent.error_description = (query.get("error_description") or [None])[0]
+                code = (query.get("code") or [None])[0]
+                state = (query.get("state") or [None])[0]
+                error = (query.get("error") or [None])[0]
+                error_description = (query.get("error_description") or [None])[0]
+
+                # Ignore stray/unauthenticated hits without code/error or with invalid state
+                # so they cannot abort or hijack the active callback listener.
+                if not code and not error:
+                    self.send_response(400)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(b"Missing authorization response parameters.")
+                    return
+
+                if parent.expected_state and (
+                    not state or not hmac.compare_digest(state, parent.expected_state)
+                ):
+                    self.send_response(400)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(b"Invalid or missing OAuth state parameter.")
+                    return
+
+                parent.code = code
+                parent.state = state
+                parent.error = error
+                parent.error_description = error_description
                 parent._event.set()
 
                 if parent.error:
@@ -236,6 +369,83 @@ class OutlookAuthManager:
         self._now = now_fn
         self._pkce_server: Optional[_LoopbackCallbackServer] = None
 
+    def is_permissions_locked(self) -> bool:
+        """Return True when OUTLOOK_PERMISSIONS env var locks runtime permission changes."""
+        return bool((os.environ.get("OUTLOOK_PERMISSIONS") or "").strip())
+
+    def get_permissions(self) -> List[str]:
+        """Return the active list of enabled MCP permissions in canonical order."""
+        env_spec = (os.environ.get("OUTLOOK_PERMISSIONS") or "").strip()
+        if env_spec:
+            return parse_permissions_spec(env_spec)
+        saved = _read_json(self.config_path) or {}
+        if "permissions" in saved and isinstance(saved["permissions"], list):
+            return normalize_permission_list(saved["permissions"])
+        return list(PERMISSION_PRESETS[DEFAULT_PRESET])
+
+    def set_permissions(
+        self,
+        preset: Optional[str] = None,
+        permissions: Optional[Iterable[str]] = None,
+        enable: Optional[Iterable[str]] = None,
+        disable: Optional[Iterable[str]] = None,
+    ) -> Dict[str, Any]:
+        """Update active MCP permission switches and report whether Microsoft re-auth is needed."""
+        if self.is_permissions_locked():
+            raise PermissionDeniedError(
+                "Permissions are locked by the OUTLOOK_PERMISSIONS environment variable and cannot be changed via MCP."
+            )
+        if preset is None and permissions is None and enable is None and disable is None:
+            raise ValueError(
+                "Provide at least one of `preset`, `permissions`, `enable`, or `disable`."
+            )
+
+        current_perms = self.get_permissions()
+        new_perms = resolve_updated_permissions(
+            current=current_perms,
+            preset=preset,
+            permissions=permissions,
+            enable=enable,
+            disable=disable,
+        )
+
+        saved_cfg = _read_json(self.config_path) or {}
+        saved_cfg["permissions"] = new_perms
+        _secure_write_json(self.config_path, saved_cfg)
+
+        tokens = _read_json(self.tokens_path)
+        authenticated = bool(tokens and (tokens.get("access_token") or tokens.get("refresh_token")))
+        granted_scopes = (tokens.get("scope") or "").split() if tokens else []
+        missing_scopes = (
+            missing_scopes_for_permissions(new_perms, granted_scopes)
+            if authenticated and granted_scopes
+            else []
+        )
+        reauth_required = bool(authenticated and missing_scopes)
+
+        required_scopes = scopes_for_permissions(new_perms)
+        preset_name = detect_preset(new_perms)
+        if reauth_required:
+            msg = (
+                f"Permissions updated to '{preset_name}'. Your current Microsoft token is missing "
+                f"scopes ({', '.join(missing_scopes)}); call `outlook_auth_start` to grant them."
+            )
+        else:
+            msg = (
+                f"Permissions updated to '{preset_name}' and applied immediately at the MCP server layer."
+            )
+
+        return {
+            "updated": True,
+            "preset": preset_name,
+            "permissions": new_perms,
+            "required_scopes": required_scopes,
+            "permissions_locked": False,
+            "reauth_required": reauth_required,
+            "missing_scopes": missing_scopes,
+            "message": msg,
+        }
+
     def get_config(self) -> Dict[str, str]:
         saved = _read_json(self.config_path) or {}
         client_id = (
@@ -247,12 +457,14 @@ class OutlookAuthManager:
         redirect_uri = (
             os.environ.get("OUTLOOK_REDIRECT_URI") or saved.get("redirect_uri") or DEFAULT_REDIRECT_URI
         ).strip()
-        scopes = (os.environ.get("OUTLOOK_SCOPES") or saved.get("scopes") or DEFAULT_SCOPES).strip()
+        explicit_scopes = (os.environ.get("OUTLOOK_SCOPES") or saved.get("scopes") or "").strip()
+        derived_scopes = " ".join(scopes_for_permissions(self.get_permissions()))
+        scopes = explicit_scopes or derived_scopes or DEFAULT_SCOPES
         return {
             "client_id": client_id,
             "tenant_id": tenant_id or DEFAULT_TENANT_ID,
             "redirect_uri": redirect_uri or DEFAULT_REDIRECT_URI,
-            "scopes": scopes or DEFAULT_SCOPES,
+            "scopes": scopes,
         }
 
     def configure(
@@ -262,25 +474,35 @@ class OutlookAuthManager:
         redirect_uri: Optional[str] = None,
         scopes: Optional[str] = None,
     ) -> Dict[str, Any]:
-        cleaned_client_id = (client_id or "").strip()
-        if not cleaned_client_id:
-            raise ConfigError("client_id must be a non-empty Microsoft Entra ID Application (client) ID.")
+        cleaned_client_id = validate_client_id(client_id)
 
         current = _read_json(self.config_path) or {}
-        updated = {
-            "client_id": cleaned_client_id,
-            "tenant_id": (tenant_id or current.get("tenant_id") or DEFAULT_TENANT_ID).strip(),
-            "redirect_uri": (redirect_uri or current.get("redirect_uri") or DEFAULT_REDIRECT_URI).strip(),
-            "scopes": (scopes or current.get("scopes") or DEFAULT_SCOPES).strip(),
-        }
+        cleaned_tenant_id = validate_tenant_id(
+            tenant_id if tenant_id is not None else (current.get("tenant_id") or DEFAULT_TENANT_ID)
+        )
+        cleaned_redirect_uri = validate_redirect_uri(
+            redirect_uri if redirect_uri is not None else (current.get("redirect_uri") or DEFAULT_REDIRECT_URI)
+        )
+
+        updated: Dict[str, Any] = dict(current)
+        updated["client_id"] = cleaned_client_id
+        updated["tenant_id"] = cleaned_tenant_id
+        updated["redirect_uri"] = cleaned_redirect_uri
+
+        if scopes is not None:
+            cleaned_scopes = scopes.strip()
+            if not cleaned_scopes:
+                raise ConfigError("scopes must be a non-empty space-separated list of OAuth scopes.")
+            updated["scopes"] = cleaned_scopes
+
         _secure_write_json(self.config_path, updated)
+        effective_cfg = self.get_config()
         return {
             "configured": True,
             "client_id": updated["client_id"],
             "tenant_id": updated["tenant_id"],
             "redirect_uri": updated["redirect_uri"],
-            "scopes": updated["scopes"].split(),
-            "config_path": str(self.config_path),
+            "scopes": effective_cfg["scopes"].split(),
         }
 
     def _require_client_id(self) -> Dict[str, str]:
@@ -291,6 +513,9 @@ class OutlookAuthManager:
                 "Entra ID Application (client) ID, or set the OUTLOOK_CLIENT_ID environment variable. "
                 "See references/azure-setup.md for a 2-minute setup guide."
             )
+        cfg["client_id"] = validate_client_id(cfg["client_id"])
+        cfg["tenant_id"] = validate_tenant_id(cfg["tenant_id"])
+        cfg["redirect_uri"] = validate_redirect_uri(cfg["redirect_uri"])
         return cfg
 
     def start_device_code_flow(self) -> Dict[str, Any]:
@@ -355,6 +580,7 @@ class OutlookAuthManager:
                     parsed.hostname,
                     parsed.port,
                     parsed.path or "/callback",
+                    expected_state=state,
                 )
                 listener_started = server.start()
                 if listener_started:
@@ -432,7 +658,9 @@ class OutlookAuthManager:
         raise AuthRequiredError(f"Unsupported pending auth method: {method!r}")
 
     def _complete_device_code(self, pending: Dict[str, Any], wait_seconds: int = 0) -> Dict[str, Any]:
-        url = f"{AUTHORITY_BASE}/{pending['tenant_id']}/oauth2/v2.0/token"
+        tenant_id = validate_tenant_id(pending["tenant_id"])
+        client_id = validate_client_id(pending["client_id"])
+        url = f"{AUTHORITY_BASE}/{tenant_id}/oauth2/v2.0/token"
         interval = max(1, int(pending.get("interval", 5)))
         deadline = self._now() + max(0, min(wait_seconds, 60))
 
@@ -441,13 +669,13 @@ class OutlookAuthManager:
                 url,
                 {
                     "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                    "client_id": pending["client_id"],
+                    "client_id": client_id,
                     "device_code": pending["device_code"],
                 },
                 30,
             )
             if status < 400 and "access_token" in data:
-                saved = self._save_token_response(data, pending["tenant_id"], pending["client_id"])
+                saved = self._save_token_response(data, tenant_id, client_id)
                 self._clear_pending()
                 return {
                     "authenticated": True,
@@ -489,8 +717,10 @@ class OutlookAuthManager:
     ) -> Dict[str, Any]:
         code = (authorization_code or "").strip() or None
         received_state: Optional[str] = None
+        state_required = False
 
         if not code and redirect_url:
+            state_required = True
             parsed = urlparse(redirect_url.strip())
             params = parse_qs(parsed.query)
             if params.get("error"):
@@ -502,6 +732,7 @@ class OutlookAuthManager:
             received_state = (params.get("state") or [None])[0]
 
         if not code and self._pkce_server is not None:
+            state_required = True
             if wait_seconds > 0:
                 self._pkce_server.wait_for_result(timeout=min(wait_seconds, 60))
             if self._pkce_server.error:
@@ -525,17 +756,26 @@ class OutlookAuthManager:
             }
 
         expected_state = pending.get("state")
-        if received_state is not None and expected_state and received_state != expected_state:
-            raise OAuthError("state_mismatch", "OAuth state parameter did not match the pending flow.")
+        if expected_state:
+            if state_required and not received_state:
+                raise OAuthError(
+                    "state_mismatch",
+                    "Missing OAuth state parameter in redirect response.",
+                )
+            if received_state is not None and not hmac.compare_digest(received_state, expected_state):
+                raise OAuthError("state_mismatch", "OAuth state parameter did not match the pending flow.")
 
-        url = f"{AUTHORITY_BASE}/{pending['tenant_id']}/oauth2/v2.0/token"
+        tenant_id = validate_tenant_id(pending["tenant_id"])
+        client_id = validate_client_id(pending["client_id"])
+        redirect_uri = validate_redirect_uri(pending["redirect_uri"])
+        url = f"{AUTHORITY_BASE}/{tenant_id}/oauth2/v2.0/token"
         status, data = self._post_form(
             url,
             {
                 "grant_type": "authorization_code",
-                "client_id": pending["client_id"],
+                "client_id": client_id,
                 "code": code,
-                "redirect_uri": pending["redirect_uri"],
+                "redirect_uri": redirect_uri,
                 "code_verifier": pending["code_verifier"],
                 "scope": pending["scopes"],
             },
@@ -552,7 +792,7 @@ class OutlookAuthManager:
                 status,
             )
 
-        saved = self._save_token_response(data, pending["tenant_id"], pending["client_id"])
+        saved = self._save_token_response(data, tenant_id, client_id)
         self._clear_pending()
         return {
             "authenticated": True,
@@ -609,10 +849,19 @@ class OutlookAuthManager:
             )
 
         cfg = self.get_config()
-        tenant_id = tokens.get("tenant_id") or cfg["tenant_id"]
-        client_id = tokens.get("client_id") or cfg["client_id"]
-        if not client_id:
+        tenant_id = validate_tenant_id(tokens.get("tenant_id") or cfg["tenant_id"])
+        raw_client_id = tokens.get("client_id") or cfg["client_id"]
+        if not raw_client_id:
             raise ConfigError("Outlook Client ID is missing; cannot refresh access token.")
+        client_id = validate_client_id(raw_client_id)
+
+        granted_scopes = (tokens.get("scope") or "").split()
+        refresh_scope = cfg["scopes"]
+        if granted_scopes and missing_scopes_for_permissions(self.get_permissions(), granted_scopes):
+            scope_list = list(granted_scopes)
+            if "offline_access" not in {s.lower() for s in scope_list}:
+                scope_list.insert(0, "offline_access")
+            refresh_scope = " ".join(scope_list)
 
         url = f"{AUTHORITY_BASE}/{tenant_id}/oauth2/v2.0/token"
         status, data = self._post_form(
@@ -621,7 +870,7 @@ class OutlookAuthManager:
                 "grant_type": "refresh_token",
                 "client_id": client_id,
                 "refresh_token": refresh_token,
-                "scope": cfg["scopes"],
+                "scope": refresh_scope,
             },
             30,
         )
@@ -649,7 +898,7 @@ class OutlookAuthManager:
         token_valid = False
         has_refresh = False
         expires_in = 0
-        granted_scopes = []
+        granted_scopes: List[str] = []
         if tokens and tokens.get("access_token"):
             expires_at = float(tokens.get("expires_at", 0))
             expires_in = max(0, int(expires_at - now))
@@ -666,19 +915,30 @@ class OutlookAuthManager:
                 "expires_in": max(0, int(float(pending["expires_at"]) - now)),
             }
 
+        active_permissions = self.get_permissions()
+        authenticated = token_valid or has_refresh
+        missing_scopes = (
+            missing_scopes_for_permissions(active_permissions, granted_scopes)
+            if authenticated and granted_scopes
+            else []
+        )
+
         return {
             "configured": bool(cfg["client_id"]),
             "client_id": cfg["client_id"] or None,
             "using_default_client_id": bool(DEFAULT_CLIENT_ID and cfg["client_id"] == DEFAULT_CLIENT_ID),
             "tenant_id": cfg["tenant_id"],
             "redirect_uri": cfg["redirect_uri"],
-            "authenticated": token_valid or has_refresh,
+            "authenticated": authenticated,
             "access_token_active": token_valid,
             "access_token_expires_in_seconds": expires_in,
             "has_refresh_token": has_refresh,
             "granted_scopes": granted_scopes,
+            "permission_preset": detect_preset(active_permissions),
+            "permissions": active_permissions,
+            "permissions_locked": self.is_permissions_locked(),
+            "missing_scopes": missing_scopes,
             "pending_auth": pending_info,
-            "data_dir": str(self.data_dir),
         }
 
     def logout(self) -> Dict[str, Any]:

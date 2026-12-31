@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Set, Tuple
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode, urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from . import __version__
 from .auth import OutlookAuthManager
 
 GRAPH_BASE_URL = "https://graph.microsoft.com/v1.0"
+ALLOWED_GRAPH_HOSTS = {"graph.microsoft.com"}
 MAX_RETRY_WAIT_SECONDS = 10
+MAX_GRAPH_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MiB
 
 
 class GraphAPIError(RuntimeError):
@@ -35,6 +38,23 @@ class GraphAPIError(RuntimeError):
         super().__init__(detail)
 
 
+class _SafeGraphRedirectHandler(HTTPRedirectHandler):
+    """Prevent Bearer tokens from being forwarded to untrusted hosts on HTTP redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        parsed = urlparse(newurl)
+        if parsed.scheme != "https" or parsed.hostname not in ALLOWED_GRAPH_HOSTS:
+            raise GraphAPIError(
+                code,
+                "UntrustedRedirect",
+                "Refused redirect away from Microsoft Graph host.",
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_GRAPH_OPENER = build_opener(_SafeGraphRedirectHandler)
+
+
 def _default_http_call(
     method: str,
     url: str,
@@ -44,12 +64,19 @@ def _default_http_call(
 ) -> Tuple[int, Dict[str, str], bytes]:
     req = Request(url, data=body_bytes, headers=headers, method=method)
     try:
-        with urlopen(req, timeout=timeout) as resp:
+        with _GRAPH_OPENER.open(req, timeout=timeout) as resp:
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            return resp.status, resp_headers, resp.read()
+            raw = resp.read(MAX_GRAPH_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_GRAPH_RESPONSE_BYTES:
+                raise GraphAPIError(
+                    resp.status,
+                    "ResponseTooLarge",
+                    "Microsoft Graph response exceeded safety size limit.",
+                )
+            return resp.status, resp_headers, raw
     except HTTPError as exc:
         resp_headers = {k.lower(): v for k, v in exc.headers.items()}
-        return exc.code, resp_headers, exc.read()
+        return exc.code, resp_headers, exc.read(MAX_GRAPH_RESPONSE_BYTES)
     except URLError as exc:
         raise GraphAPIError(0, "NetworkError", f"Failed to connect to Microsoft Graph: {exc.reason}") from exc
 
@@ -70,6 +97,25 @@ class GraphClient:
         self._http_call = http_call or _default_http_call
         self._sleep = sleep_fn
         self.base_url = base_url.rstrip("/")
+        parsed_base = urlparse(self.base_url)
+        if parsed_base.scheme != "https" or not parsed_base.hostname:
+            raise ValueError("GraphClient base_url must be a valid https:// URL.")
+        self._allowed_hosts: Set[str] = set(ALLOWED_GRAPH_HOSTS) | {parsed_base.hostname}
+
+    def _build_url(self, path: str) -> str:
+        if path.startswith(("https://", "http://")):
+            parsed = urlparse(path)
+            if (
+                parsed.scheme != "https"
+                or parsed.hostname not in self._allowed_hosts
+                or parsed.username is not None
+                or parsed.password is not None
+            ):
+                raise ValueError("Refusing to send Microsoft Graph credentials to an untrusted URL.")
+            return path
+        if not path.startswith("/"):
+            path = f"/{path}"
+        return f"{self.base_url}{path}"
 
     def request(
         self,
@@ -80,7 +126,7 @@ class GraphClient:
         extra_headers: Optional[Dict[str, str]] = None,
         timeout: int = 30,
     ) -> Any:
-        url = path if path.startswith("https://") else f"{self.base_url}/{path.lstrip('/')}"
+        url = self._build_url(path)
         if params:
             filtered = [(k, str(v)) for k, v in params.items() if v is not None]
             if filtered:
@@ -98,7 +144,7 @@ class GraphClient:
             headers = {
                 "Authorization": f"Bearer {access_token}",
                 "Accept": "application/json",
-                "User-Agent": "antigravity-outlook-mcp/0.1.0",
+                "User-Agent": f"antigravity-outlook-mcp/{__version__}",
             }
             if body_bytes is not None:
                 headers["Content-Type"] = "application/json"

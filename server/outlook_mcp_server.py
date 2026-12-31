@@ -16,6 +16,7 @@ if str(_PLUGIN_ROOT) not in sys.path:
 from server import __version__
 from server.auth import AuthRequiredError, ConfigError, OAuthError, OutlookAuthManager
 from server.graph import GraphAPIError, GraphClient
+from server.permissions import PermissionDeniedError
 from server.tools import OutlookToolbox
 
 SUPPORTED_PROTOCOL_VERSIONS = {"2025-06-18", "2025-03-26", "2024-11-05"}
@@ -109,7 +110,14 @@ class OutlookMCPServer:
                     "isError": False,
                 },
             )
-        except (ConfigError, AuthRequiredError, OAuthError, GraphAPIError, ValueError) as exc:
+        except (
+            ConfigError,
+            AuthRequiredError,
+            OAuthError,
+            GraphAPIError,
+            PermissionDeniedError,
+            ValueError,
+        ) as exc:
             error_payload = {
                 "error": type(exc).__name__,
                 "message": str(exc),

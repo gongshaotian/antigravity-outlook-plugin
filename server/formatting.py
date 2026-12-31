@@ -38,27 +38,63 @@ _BLOCK_TAGS = {
     "tr",
     "ul",
 }
-_SKIP_TAGS = {"script", "style", "head", "title"}
+_SKIP_TAGS = {"script", "style", "head", "title", "noscript", "template", "iframe", "object"}
+_VOID_TAGS = {
+    "area",
+    "base",
+    "br",
+    "col",
+    "embed",
+    "hr",
+    "img",
+    "input",
+    "link",
+    "meta",
+    "param",
+    "source",
+    "track",
+    "wbr",
+}
+_HIDDEN_STYLE_RE = re.compile(
+    r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden|"
+    r"opacity\s*:\s*0(?:\.0+)?|font-size\s*:\s*0(?:px|pt|em|rem|%)?)"
+    r"\s*(?:!important\s*)?(?:;|$)",
+    re.IGNORECASE,
+)
+_TIMEZONE_RE = re.compile(r"^[A-Za-z0-9_/+.:() -]{1,80}$")
 _EMAIL_RE = re.compile(r"^\s*(?:(?P<name>[^<>]+?)\s*)?<\s*(?P<email>[^<>\s@]+@[^<>\s@]+)\s*>\s*$")
 _PLAIN_EMAIL_RE = re.compile(r"^[^\s@<>]+@[^\s@<>]+$")
 
 
+def _is_hidden_attrs(attrs: List[tuple[str, Optional[str]]]) -> bool:
+    for key, val in attrs:
+        k = key.lower()
+        if k == "hidden":
+            return True
+        if k == "style" and val and _HIDDEN_STYLE_RE.search(val):
+            return True
+    return False
+
+
 class _HTMLToTextParser(HTMLParser):
-    """Lightweight stdlib HTML-to-plain-text converter."""
+    """Lightweight stdlib HTML-to-plain-text converter that drops scripts, styles, and hidden elements."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._chunks: List[str] = []
-        self._skip_depth = 0
+        self._skip_stack: List[str] = []
         self._link_href: Optional[str] = None
         self._link_text: List[str] = []
 
     def handle_starttag(self, tag: str, attrs: List[tuple[str, Optional[str]]]) -> None:
         lower = tag.lower()
-        if lower in _SKIP_TAGS:
-            self._skip_depth += 1
+        if self._skip_stack:
+            if lower not in _VOID_TAGS and lower == self._skip_stack[-1]:
+                self._skip_stack.append(lower)
             return
-        if self._skip_depth > 0:
+        if lower in _SKIP_TAGS or _is_hidden_attrs(attrs):
+            if lower not in _VOID_TAGS:
+                self._skip_stack.append(lower)
             return
         if lower == "br":
             self._chunks.append("\n")
@@ -73,13 +109,18 @@ class _HTMLToTextParser(HTMLParser):
                 self._link_href = href
                 self._link_text = []
 
+    def handle_startendtag(self, tag: str, attrs: List[tuple[str, Optional[str]]]) -> None:
+        lower = tag.lower()
+        if self._skip_stack or lower in _SKIP_TAGS or _is_hidden_attrs(attrs):
+            return
+        if lower == "br":
+            self._chunks.append("\n")
+
     def handle_endtag(self, tag: str) -> None:
         lower = tag.lower()
-        if lower in _SKIP_TAGS:
-            if self._skip_depth > 0:
-                self._skip_depth -= 1
-            return
-        if self._skip_depth > 0:
+        if self._skip_stack:
+            if lower == self._skip_stack[-1]:
+                self._skip_stack.pop()
             return
         if lower == "a" and self._link_href is not None:
             label = "".join(self._link_text).strip()
@@ -96,7 +137,7 @@ class _HTMLToTextParser(HTMLParser):
             self._chunks.append("\n")
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth > 0:
+        if self._skip_stack:
             return
         if self._link_href is not None:
             self._link_text.append(data)
@@ -140,6 +181,16 @@ def validate_graph_id(value: str, label: str = "id") -> str:
     return quote(cleaned, safe="")
 
 
+def validate_timezone(value: str) -> str:
+    """Validate an IANA or Windows timezone identifier for safe HTTP header use."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("timezone must be a non-empty string.")
+    cleaned = value.strip()
+    if not _TIMEZONE_RE.match(cleaned):
+        raise ValueError(f"Invalid timezone value: {cleaned!r}")
+    return cleaned
+
+
 def escape_odata_string(value: str) -> str:
     """Escape single quotes for OData $filter string literals."""
     return value.replace("'", "''")
@@ -147,7 +198,7 @@ def escape_odata_string(value: str) -> str:
 
 def escape_search_query(value: str) -> str:
     """Wrap a search query in double quotes for Microsoft Graph $search."""
-    cleaned = value.replace('"', '\\"').strip()
+    cleaned = value.replace("\r", " ").replace("\n", " ").replace("\\", "\\\\").replace('"', '\\"').strip()
     return f'"{cleaned}"'
 
 
@@ -274,7 +325,11 @@ def format_message_detail(
     return result
 
 
-def format_event(event: Dict[str, Any], include_body: bool = False) -> Dict[str, Any]:
+def format_event(
+    event: Dict[str, Any],
+    include_body: bool = False,
+    max_body_chars: int = 20000,
+) -> Dict[str, Any]:
     """Return a clean summary/detail representation of a Graph calendar event."""
     location = event.get("location") or {}
     online_meeting = event.get("onlineMeeting") or {}
@@ -309,7 +364,13 @@ def format_event(event: Dict[str, Any], include_body: bool = False) -> Dict[str,
         body_obj = event.get("body") or {}
         content_type = (body_obj.get("contentType") or "text").lower()
         raw_content = body_obj.get("content") or ""
-        result["bodyText"] = html_to_text(raw_content) if content_type == "html" else raw_content.strip()
+        plain_text = html_to_text(raw_content) if content_type == "html" else raw_content.strip()
+        truncated = False
+        if max_body_chars > 0 and len(plain_text) > max_body_chars:
+            plain_text = plain_text[:max_body_chars] + "\n...[truncated]"
+            truncated = True
+        result["bodyText"] = plain_text
+        result["bodyTruncated"] = truncated
     return result
 
 

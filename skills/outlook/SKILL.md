@@ -11,10 +11,10 @@ description: >-
 Use the `outlook-graph` MCP tools to manage Outlook mail, calendar, and contacts
 via Microsoft Graph API v1.0.
 
-## 1. Check Status & Authenticate
+## 1. Check Status, Permissions & Authenticate
 
 1. Call `outlook_auth_status` first when starting an Outlook task or if a tool
-   reports an authentication error.
+   reports an authentication or permission error.
 2. **Zero-setup sign-in**: The plugin ships with a built-in public OAuth 2.0
    Client ID (`tenant_id: "common"`), so users can sign in directly without
    registering their own Azure app.
@@ -22,9 +22,26 @@ via Microsoft Graph API v1.0.
      app registration (e.g., enterprise policy or custom branding), guide them
      with [references/azure-setup.md](./references/azure-setup.md) and call
      `outlook_configure`.
-3. If `authenticated` is `false`:
+3. **Permission presets & switches** (enforced at the MCP server layer and
+   paired with minimal Microsoft Graph OAuth scopes):
+   - `full` (default): All mail, calendar, and contacts capabilities.
+   - `safe_draft`: `mail_read`, `mail_draft`, `calendar_read` (blocks sending,
+     deleting, organizing, calendar writes, and contacts).
+   - `read_only`: `mail_read`, `calendar_read` only.
+   - Individual switches: `mail_read`, `mail_draft`, `mail_organize`,
+     `mail_delete`, `mail_send`, `calendar_read`, `calendar_write`,
+     `contacts_read`.
+   - When the user is signing in for the first time and hasn't specified a
+     permission level, briefly offer the 3 presets (`full`, `safe_draft`,
+     `read_only`)—or proceed with `full` if they explicitly ask to sign in right
+     away—and pass `preset` (or `permissions`) to `outlook_auth_start`.
+   - To tighten or adjust permissions later, call `outlook_set_permissions`.
+     Disabling capabilities takes effect immediately without re-login; if
+     enabling a capability returns `reauth_required: true`, guide the user
+     through a quick `outlook_auth_start` re-consent.
+4. If `authenticated` is `false`:
    - Call `outlook_auth_start` with `method: "device_code"` (recommended default;
-     works without opening a local port).
+     works without opening a local port) and the chosen `preset` / `permissions`.
    - Present the returned `verification_uri` and `user_code` clearly to the user
      and wait for them to confirm they completed sign-in in their browser.
    - Call `outlook_auth_complete` to finish exchanging the code for tokens.

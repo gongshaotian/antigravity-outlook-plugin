@@ -17,7 +17,7 @@ from .formatting import (
     validate_graph_id,
     validate_timezone,
 )
-from .graph import GraphClient
+from .graph import GraphAPIError, GraphClient
 from .permissions import (
     ALL_PERMISSIONS,
     PERMISSION_PRESETS,
@@ -239,6 +239,30 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "readOnlyHint": True,
             "destructiveHint": False,
             "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    {
+        "name": "outlook_create_folder",
+        "description": "Create a new mail folder or subfolder in Outlook (e.g. to organize emails into categories).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "display_name": {
+                    "type": "string",
+                    "description": "Display name of the new folder (e.g. 'Finance', 'Invoices', 'Receipts').",
+                },
+                "parent_folder": {
+                    "type": "string",
+                    "description": "Optional parent folder ID or well-known name (e.g. 'inbox', 'archive') to create a nested subfolder. Omit to create a top-level folder.",
+                },
+            },
+            "required": ["display_name"],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
             "openWorldHint": True,
         },
     },
@@ -894,6 +918,44 @@ class OutlookToolbox:
         return {
             "count": len(folders),
             "folders": folders,
+        }
+
+    def _tool_outlook_create_folder(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        display_name = self._opt_str(args, "display_name")
+        if not display_name:
+            raise ValueError("`display_name` is required.")
+        if any(ord(c) < 32 or (127 <= ord(c) <= 159) for c in display_name):
+            raise ValueError("`display_name` cannot contain control characters.")
+
+        parent_folder = self._opt_str(args, "parent_folder")
+        if parent_folder:
+            safe_parent = validate_graph_id(parent_folder, "parent_folder")
+            path = f"/me/mailFolders/{safe_parent}/childFolders"
+            payload: Dict[str, Any] = {"displayName": display_name}
+        else:
+            path = "/me/mailFolders"
+            payload = {"displayName": display_name, "isHidden": False}
+
+        try:
+            created = self.graph.request("POST", path, body=payload)
+        except GraphAPIError as err:
+            if err.status_code == 409 or err.code == "ErrorFolderExists":
+                raise ValueError(
+                    f"A folder named '{display_name}' already exists in the destination. "
+                    "Use `outlook_list_folders` to find its ID."
+                ) from err
+            raise
+
+        return {
+            "created": True,
+            "folder": {
+                "id": created.get("id", ""),
+                "displayName": created.get("displayName", display_name),
+                "parentFolderId": created.get("parentFolderId"),
+                "totalItemCount": created.get("totalItemCount", 0),
+                "unreadItemCount": created.get("unreadItemCount", 0),
+                "childFolderCount": created.get("childFolderCount", 0),
+            },
         }
 
     @staticmethod

@@ -364,6 +364,68 @@ class GraphAndToolsTests(unittest.TestCase):
         dl = self.toolbox.call_tool("outlook_delete_message", {"message_id": "m1"})
         self.assertTrue(dl["deleted"])
 
+    def test_create_folder_top_level_and_child(self) -> None:
+        # 1. Top-level folder creation
+        self._enqueue_json({
+            "id": "f_finance",
+            "displayName": "Finance",
+            "parentFolderId": None,
+            "totalItemCount": 0,
+            "unreadItemCount": 0,
+            "childFolderCount": 0,
+        })
+        top_res = self.toolbox.call_tool("outlook_create_folder", {"display_name": "Finance"})
+        self.assertTrue(top_res["created"])
+        self.assertEqual(top_res["folder"]["id"], "f_finance")
+        self.assertEqual(top_res["folder"]["displayName"], "Finance")
+        self.assertIsNone(top_res["folder"]["parentFolderId"])
+        self.assertEqual(self.http_requests[-1][0], "POST")
+        self.assertTrue(self.http_requests[-1][1].endswith("/me/mailFolders"))
+        self.assertEqual(self.http_requests[-1][3], {"displayName": "Finance", "isHidden": False})
+
+        # 2. Child / subfolder creation
+        self._enqueue_json({
+            "id": "f_receipts",
+            "displayName": "Receipts",
+            "parentFolderId": "f_finance",
+            "totalItemCount": 0,
+            "unreadItemCount": 0,
+            "childFolderCount": 0,
+        })
+        child_res = self.toolbox.call_tool(
+            "outlook_create_folder",
+            {"display_name": "Receipts", "parent_folder": "f_finance"},
+        )
+        self.assertTrue(child_res["created"])
+        self.assertEqual(child_res["folder"]["id"], "f_receipts")
+        self.assertEqual(child_res["folder"]["displayName"], "Receipts")
+        self.assertEqual(child_res["folder"]["parentFolderId"], "f_finance")
+        self.assertEqual(self.http_requests[-1][0], "POST")
+        self.assertTrue(self.http_requests[-1][1].endswith("/me/mailFolders/f_finance/childFolders"))
+        self.assertEqual(self.http_requests[-1][3], {"displayName": "Receipts"})
+
+        # 3. 409 Conflict (ErrorFolderExists) handling
+        self._enqueue_json(
+            {"error": {"code": "ErrorFolderExists", "message": "A folder with the specified name already exists."}},
+            status=409,
+        )
+        with self.assertRaises(ValueError) as ctx:
+            self.toolbox.call_tool("outlook_create_folder", {"display_name": "Finance"})
+        self.assertIn("already exists", str(ctx.exception))
+
+        # 4. Input validation
+        with self.assertRaises(ValueError):
+            self.toolbox.call_tool("outlook_create_folder", {"display_name": ""})
+        with self.assertRaises(ValueError):
+            self.toolbox.call_tool("outlook_create_folder", {"display_name": "   "})
+        with self.assertRaises(ValueError):
+            self.toolbox.call_tool("outlook_create_folder", {"display_name": 123})
+        for bad in ("Folder\nBad", "Folder\rBad", "Folder\tBad", "Folder\x00Bad", "Folder\x7fBad"):
+            with self.assertRaises(ValueError):
+                self.toolbox.call_tool("outlook_create_folder", {"display_name": bad})
+        with self.assertRaises(ValueError):
+            self.toolbox.call_tool("outlook_create_folder", {"display_name": "Sub", "parent_folder": "../evil"})
+
     def test_reply_message_preserves_newlines_escapes_html_and_supports_html_mode(self) -> None:
         multiline = (
             "Hi Alice,\n\n"
@@ -561,10 +623,11 @@ class StdioMCPIntegrationTests(unittest.TestCase):
 
             # 3: tools/list
             tools = responses[2]["result"]["tools"]
-            self.assertEqual(len(tools), 21)
+            self.assertEqual(len(tools), 22)
             names = [t["name"] for t in tools]
             self.assertEqual(len(names), len(set(names)))
             self.assertTrue(all(n.startswith("outlook_") for n in names))
+            self.assertIn("outlook_create_folder", names)
 
             # 4: configure
             cfg_res = json.loads(responses[3]["result"]["content"][0]["text"])
@@ -873,6 +936,7 @@ class PermissionControlTests(unittest.TestCase):
             ("outlook_update_message", {"message_id": "m1", "is_read": True}),
             ("outlook_move_message", {"message_id": "m1", "destination_folder": "archive"}),
             ("outlook_move_message", {"message_id": "m1", "destination_folder": "deleteditems"}),
+            ("outlook_create_folder", {"display_name": "TestFolder"}),
             ("outlook_delete_message", {"message_id": "m1"}),
             ("outlook_create_event", {"subject": "Meet", "start_datetime": "2026-12-30T10:00:00", "end_datetime": "2026-12-30T11:00:00"}),
             ("outlook_list_contacts", {}),

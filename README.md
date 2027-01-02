@@ -17,7 +17,7 @@
 | Category | Tools |
 | :--- | :--- |
 | **Auth & Permissions** | `outlook_configure`, `outlook_set_permissions`, `outlook_auth_status`, `outlook_auth_start`, `outlook_auth_complete`, `outlook_auth_logout` |
-| **Mail** | `outlook_list_folders`, `outlook_list_messages`, `outlook_get_message`, `outlook_create_draft`, `outlook_send_mail`, `outlook_reply_message`, `outlook_update_message`, `outlook_move_message`, `outlook_delete_message` |
+| **Mail** | `outlook_list_folders`, `outlook_create_folder`, `outlook_list_messages`, `outlook_get_message`, `outlook_create_draft`, `outlook_send_mail`, `outlook_reply_message`, `outlook_update_message`, `outlook_move_message`, `outlook_delete_message` |
 | **Calendar** | `outlook_list_events`, `outlook_create_event`, `outlook_update_event`, `outlook_cancel_event` |
 | **Contacts** | `outlook_list_contacts`, `outlook_get_contact` |
 

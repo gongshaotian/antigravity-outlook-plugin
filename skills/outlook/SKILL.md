@@ -50,8 +50,9 @@ via Microsoft Graph API v1.0.
 
 ## 2. Mail Workflows
 
-- **Browse folders:** Call `outlook_list_folders` to inspect unread counts and
-  custom folder IDs.
+- **Browse & create folders:** Call `outlook_list_folders` to inspect unread counts and
+  custom folder IDs, or `outlook_create_folder` (with `display_name` and optional `parent_folder`)
+  to create new mail folders and nested categories.
 - **Triage & search:** Call `outlook_list_messages` with `folder: "inbox"`,
   `unread_only: true`, or `query` for keyword search (Graph `$search`).
   - Note: When `query` is provided, pagination via `skip` is not supported by
@@ -63,9 +64,10 @@ via Microsoft Graph API v1.0.
     to prepare messages safely.
   - Only call `outlook_send_mail` or `outlook_reply_message` (`create_draft: false`)
     after explicit user confirmation of recipients, subject, and body.
-- **Organize:** Use `outlook_update_message` (read/unread, flag, categories),
-  `outlook_move_message` (`archive`, `inbox`, `deleteditems`, or folder ID), and
-  `outlook_delete_message` (confirm before deleting).
+- **Organize:** Use `outlook_create_folder` to create destination folders/subfolders,
+  `outlook_update_message` (read/unread, flag, categories), `outlook_move_message`
+  (`archive`, `inbox`, `deleteditems`, or folder ID), and `outlook_delete_message`
+  (confirm before deleting).
 
 ## 3. Calendar Workflows
 
